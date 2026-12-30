@@ -1,50 +1,58 @@
 """-eps u'' + u^3 = f on (0, 1),  u(0) = u(1) = 0.
 
-Weak form: find u with  eps (u', v') + (u^3, v) - (f, v) = 0  for all v.
+Weak form:  eps (u', v') + (u^3, v) = (f, v)
+Exact solution with boundary layers of width sqrt(eps):
+    u = 1 - cosh((x - 1/2)/sqrt(eps)) / cosh(1/(2 sqrt(eps))),   f = 1 - u + u^3
 """
-import jax
+import argparse
+
 import jax.numpy as jnp
-import matplotlib.pyplot as plt
+import numpy as np
 
-from src.FEM import N, element, l2_error, newton
-
-
-def make_residual(eps, f):
-    def res_e(ue, xe):
-        xq, w, dN = element(xe)
-        u, du = N @ ue, dN @ ue
-        return N.T @ (w * (u**3 - f(xq))) + eps * du * w.sum() * dN
-    return res_e
+from src.FEM import FiniteElement
+from src.plot import plot_error, plot_forcing, plot_solution, plt, save
 
 
-@jax.jit
-def solve_manufactured(x, eps):
-    f = lambda x: eps * jnp.pi**2 * jnp.sin(jnp.pi * x) + jnp.sin(jnp.pi * x) ** 3
-    return newton(make_residual(eps, f), jnp.zeros_like(x), x)
+def exact(x, eps):
+    s = np.sqrt(eps)
+    return 1 - (jnp.exp(-x / s) + jnp.exp(-(1 - x) / s)) / (1 + np.exp(-1 / s))
 
 
-@jax.jit
-def solve_constant_f(x, eps):
-    return newton(make_residual(eps, lambda x: jnp.ones_like(x)), jnp.zeros_like(x), x)
+def forcing(x, eps):
+    u = exact(x, eps)
+    return 1 - u + u**3
+
+
+def solve(fe, eps):
+    b = fe.load(lambda x: forcing(x, eps))
+    return fe.newton(eps * fe.S, fe.T_val, lambda u: u**3, b, jnp.zeros_like(fe.x_coords))
 
 
 if __name__ == "__main__":
-    print("Exact solution u = sin(pi x), eps = 0.1")
-    prev = None
-    for n in [16, 32, 64, 128, 256]:
-        x = jnp.linspace(0, 1, n + 1)
-        u, its, _ = solve_manufactured(x, 0.1)
-        err = l2_error(u, x, lambda x: jnp.sin(jnp.pi * x))
-        rate = "" if prev is None else f"  rate {jnp.log2(prev / err):.2f}"
-        print(f"  n={n:4d}  L2 error {err:.3e}  Newton its {its}{rate}")
-        prev = err
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--Nx", type=int, default=32)
+    parser.add_argument("--basis_order", type=int, default=1)
+    parser.add_argument("--eps", type=float, nargs="+", default=[1e-1, 1e-2, 1e-3])
+    args = parser.parse_args()
 
-    print("f = 1: boundary layers of width ~ sqrt(eps)")
-    x = jnp.linspace(0, 1, 513)
-    for eps, c in zip([1e-1, 1e-2, 1e-3, 1e-4], plt.cm.Blues([0.4, 0.6, 0.8, 1.0])):
-        u, its, last = solve_constant_f(x, eps)
-        print(f"  eps={eps:.0e}  max u {u.max():.4f}  Newton its {its}  last step {last:.1e}")
-        plt.plot(x, u, color=c, lw=2, label=f"eps = {eps:.0e}")
-    plt.xlabel("x"); plt.ylabel("u"); plt.legend(frameon=False)
-    plt.title("-eps u'' + u^3 = 1")
-    plt.savefig("reaction_diffusion_1d.png", dpi=150)
+    for eps in args.eps:
+        u_exact = lambda x: exact(x, eps)
+        print(f"eps = {eps:.0e}")
+        prev = None
+        for n in [args.Nx, 2 * args.Nx, 4 * args.Nx, 8 * args.Nx]:
+            fe = FiniteElement(n, (0.0, 1.0), args.basis_order)
+            u, its = solve(fe, eps)
+            err = fe.l2_error(u, u_exact)
+            rate = "" if prev is None else f"  rate {np.log2(prev / err):.2f}"
+            print(f"  Nx={n:4d}  L2 error {err:.3e}  Newton its {its}{rate}")
+            prev = err
+
+        fe = FiniteElement(args.Nx, (0.0, 1.0), args.basis_order)
+        u, _ = solve(fe, eps)
+        x, u = np.array(fe.x_coords), np.array(u)
+        fig, axs = plt.subplots(1, 3, figsize=(18, 6))
+        fig.suptitle(rf"$-\epsilon u'' + u^3 = f$,  $\epsilon$ = {eps:g},  Nx = {args.Nx}", fontsize=22)
+        plot_forcing(axs[0], x, lambda x: forcing(x, eps))
+        plot_solution(axs[1], x, u, u_exact, "Solution $u(x)$")
+        plot_error(axs[2], x, u, u_exact)
+        save(fig, "RD_1D", f"solution_eps_{eps:g}_Nx_{args.Nx}_P{args.basis_order}")

@@ -6,7 +6,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-NODES = dict(marker="o", markersize=6, markerfacecolor="white", markeredgewidth=2)
+NODES = dict(marker="o", markersize=4.2, markerfacecolor="white", markeredgewidth=1.4)
 
 
 def _style(ax, title, ylabel):
@@ -34,10 +34,10 @@ def plot_error(ax, x, u, exact, title=r"Absolute Error $|u_h-u|$"):
     _style(ax, title, r"$|u_h(x)-u(x)|$")
 
 
-def plot_forcing(ax, x, f):
+def plot_forcing(ax, x, f, title="Forcing Term $f(x)$"):
     x_fine = np.linspace(x.min(), x.max(), 1001)
     ax.plot(x_fine, f(x_fine), "c-", linewidth=4)
-    _style(ax, "Forcing Term $f(x)$", "$f(x)$")
+    _style(ax, title, "$f(x)$")
 
 
 def save(fig, pde_type, name):

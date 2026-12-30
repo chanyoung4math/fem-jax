@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.FEM import FiniteElement
-from src.gpu import select_gpu
 from src.plot import plot_error, plot_forcing, plot_solution, plt, save
 
 
@@ -34,11 +33,14 @@ if __name__ == "__main__":
     parser.add_argument("--Nx", type=int, default=32)
     parser.add_argument("--basis_order", type=int, default=1)
     parser.add_argument("--eps", type=float, nargs="+", default=[1e-1, 1e-2, 1e-3])
-    parser.add_argument("--GPU_num", type=int, default=None, help="default: GPU with the least used memory")
     args = parser.parse_args()
-    select_gpu(args.GPU_num)
 
-    for eps in args.eps:
+    # Rows: forcing, solution, absolute error. Columns: eps
+    n_eps = len(args.eps)
+    fig, axs = plt.subplots(3, n_eps, figsize=(6 * n_eps, 16), squeeze=False)
+    fig.suptitle(rf"$-\epsilon u'' + u^3 = f$,  Nx = {args.Nx}", fontsize=22)
+
+    for j, eps in enumerate(args.eps):
         u_exact = lambda x: exact(x, eps)
         print(f"eps = {eps:.0e}")
         prev = None
@@ -53,9 +55,8 @@ if __name__ == "__main__":
         fe = FiniteElement(args.Nx, (0.0, 1.0), args.basis_order)
         u, _ = solve(fe, eps)
         x, u = np.array(fe.x_coords), np.array(u)
-        fig, axs = plt.subplots(1, 3, figsize=(18, 6))
-        fig.suptitle(rf"$-\epsilon u'' + u^3 = f$,  $\epsilon$ = {eps:g},  Nx = {args.Nx}", fontsize=22)
-        plot_forcing(axs[0], x, lambda x: forcing(x, eps))
-        plot_solution(axs[1], x, u, u_exact, "Solution $u(x)$")
-        plot_error(axs[2], x, u, u_exact)
-        save(fig, "RD_1D", f"solution_eps_{eps:g}_Nx_{args.Nx}_P{args.basis_order}")
+        plot_forcing(axs[0, j], x, lambda x: forcing(x, eps), rf"Forcing, $\epsilon$ = {eps:g}")
+        plot_solution(axs[1, j], x, u, u_exact, rf"Solution, $\epsilon$ = {eps:g}")
+        plot_error(axs[2, j], x, u, u_exact)
+
+    save(fig, "RD_1D", f"solution_Nx_{args.Nx}_P{args.basis_order}")

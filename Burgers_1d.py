@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.FEM import FiniteElement
-from src.gpu import select_gpu
 from src.plot import plot_error, plot_solution, plt, save
 
 
@@ -47,9 +46,7 @@ if __name__ == "__main__":
     parser.add_argument("--T", type=float, default=1.0)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--theta", type=float, default=0.5)
-    parser.add_argument("--GPU_num", type=int, default=None, help="default: GPU with the least used memory")
     args = parser.parse_args()
-    select_gpu(args.GPU_num)
     nu, T, steps = args.nu, args.T, args.steps
 
     # Refine h and dt together: theta = 1/2 with P1 should give rate 2

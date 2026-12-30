@@ -1,61 +1,73 @@
-"""Minimal 1D P1 finite elements in JAX.
+"""FEniCSx builds the mesh and the matrices; JAX solves the nonlinear system.
 
-You write only the element residual  R_e(u_e, x_e, ...) -> (2,)  (the weak form on one element).
-The tangent matrix comes from autodiff, and Newton solves R(u) = 0.
+Every problem here is written as
+    R(u) = A u + T^T g(Phi u) - b = 0
+    Phi : nodal values -> values at quadrature points
+    T   : weighted test functions (T_val) or their derivatives (T_dx) at quadrature points
+    g   : pointwise nonlinearity, differentiated by JAX to get the Jacobian
 """
+import basix.ufl
 import jax
 import jax.numpy as jnp
-import numpy as np
+import ufl
+from dolfinx import fem, mesh
+from mpi4py import MPI
 
 jax.config.update("jax_enable_x64", True)
 
-# 3-point Gauss rule on [0, 1] (exact up to degree 5, so u^3 v is integrated exactly for P1)
-_q, _w = np.polynomial.legendre.leggauss(3)
-QP, QW = jnp.array((_q + 1) / 2), jnp.array(_w / 2)
-N = jnp.stack([1 - QP, QP], axis=1)  # (quad, 2) shape functions
 
+class FiniteElement:
+    """Lagrange elements on an interval, homogeneous Dirichlet boundary conditions."""
 
-def element(xe):
-    """Quadrature points, weights * h, and shape-function derivatives (2,) on one element."""
-    h = xe[1] - xe[0]
-    return N @ xe, QW * h, jnp.array([-1.0, 1.0]) / h
+    def __init__(self, Nx=32, x_bounds=(0.0, 1.0), basis_order=1):
+        domain = mesh.create_interval(MPI.COMM_SELF, Nx, x_bounds)
+        V = fem.functionspace(domain, ("Lagrange", basis_order))
+        self.x_coords = jnp.array(V.tabulate_dof_coordinates()[:, 0])
 
+        fdim = domain.topology.dim - 1
+        domain.topology.create_connectivity(fdim, fdim + 1)
+        facets = mesh.exterior_facet_indices(domain.topology)
+        self.b_idx = jnp.array(fem.locate_dofs_topological(V, fdim, facets))
 
-def assemble(res_e, u, x, *nodal):
-    """Global residual R and tridiagonal tangent (lower, diag, upper).
+        # Quadrature space: one dof per quadrature point (degree 4p integrates u^3 v exactly)
+        degree = 4 * basis_order
+        Q = fem.functionspace(domain, basix.ufl.quadrature_element(domain.basix_cell(), degree=degree))
+        dx = ufl.dx(metadata={"quadrature_degree": degree, "quadrature_scheme": "default"})
+        u, v, q = ufl.TrialFunction(V), ufl.TestFunction(V), ufl.TestFunction(Q)
 
-    `nodal` holds extra nodal fields (e.g. the previous time step), passed to res_e per element.
-    """
-    pair = lambda v: jnp.stack([v[:-1], v[1:]], axis=1)  # nodal (n+1,) -> element (n, 2)
-    args = [pair(v) for v in (u, x, *nodal)]
-    Re = jax.vmap(res_e)(*args)
-    Ke = jax.vmap(jax.jacfwd(res_e))(*args)  # d R_e / d u_e
-    z = jnp.zeros_like(u)
-    R = z.at[:-1].add(Re[:, 0]).at[1:].add(Re[:, 1])
-    diag = z.at[:-1].add(Ke[:, 0, 0]).at[1:].add(Ke[:, 1, 1])
-    return R, (z.at[1:].set(Ke[:, 1, 0]), diag, z.at[:-1].set(Ke[:, 0, 1]))
+        self.S = self.to_jax(ufl.dot(ufl.grad(u), ufl.grad(v)) * ufl.dx)  # stiffness
+        self.M = self.to_jax(u * v * ufl.dx)                              # mass
+        self.T_val = self.to_jax(u * q * dx)                              # w_q phi_i(x_q)
+        self.T_dx = self.to_jax(u.dx(0) * q * dx)                         # w_q phi_i'(x_q)
+        self.w = jnp.array(fem.assemble_vector(fem.form(q * dx)).array)   # w_q
+        self.Phi = self.T_val / self.w[:, None]                           # phi_i(x_q)
+        self.x_quad = self.Phi @ self.x_coords
 
+    @staticmethod
+    def to_jax(form):
+        return jnp.array(fem.assemble_matrix(fem.form(form)).to_dense())
 
-def newton(res_e, u0, x, *nodal, bc=(0.0, 0.0), tol=1e-10, maxit=50):
-    """Solve R(u) = 0 with Dirichlet values bc. Returns (u, iterations, last step size)."""
-    ends = jnp.array([0, -1])
-    u0 = u0.at[ends].set(jnp.array(bc))
+    def load(self, f):
+        """Load vector (f, v)."""
+        return self.T_val.T @ f(self.x_quad)
 
-    def step(state):
-        u, k, _ = state
-        R, (lo, d, up) = assemble(res_e, u, x, *nodal)
-        # u already satisfies the BC, so the update is zero at both ends
-        R, d = R.at[ends].set(0.0), d.at[ends].set(1.0)
-        lo, up = lo.at[-1].set(0.0), up.at[0].set(0.0)
-        du = jax.lax.linalg.tridiagonal_solve(lo, d, up, -R[:, None])[:, 0]
-        return u + du, k + 1, jnp.max(jnp.abs(du))
+    def l2_error(self, u, exact):
+        return jnp.sqrt(self.w @ (self.Phi @ u - exact(self.x_quad)) ** 2)
 
-    keep_going = lambda s: (s[2] > tol) & (s[1] < maxit)
-    return jax.lax.while_loop(keep_going, step, (u0, 0, jnp.inf))
+    def newton(self, A, T, g, b, u0, tol=1e-10, maxit=50):
+        """Solve A u + T^T g(Phi u) = b with u = 0 on the boundary. Returns (u, iterations)."""
+        dg = jax.vmap(jax.grad(g))
 
+        def step(state):
+            u, k, _ = state
+            uq = self.Phi @ u
+            R = A @ u + T.T @ g(uq) - b
+            J = A + T.T @ (dg(uq)[:, None] * self.Phi)
+            R = R.at[self.b_idx].set(0.0)
+            J = J.at[self.b_idx].set(0.0).at[self.b_idx, self.b_idx].set(1.0)
+            du = jnp.linalg.solve(J, -R)
+            return u + du, k + 1, jnp.max(jnp.abs(du))
 
-def l2_error(u, x, exact):
-    """L2 norm of u_h - exact, by element quadrature."""
-    xq = x[:-1, None] * N[:, 0] + x[1:, None] * N[:, 1]
-    uq = u[:-1, None] * N[:, 0] + u[1:, None] * N[:, 1]
-    return jnp.sqrt(jnp.sum((uq - exact(xq)) ** 2 * QW * jnp.diff(x)[:, None]))
+        keep_going = lambda s: (s[2] > tol) & (s[1] < maxit)
+        u, its, _ = jax.lax.while_loop(keep_going, step, (u0.at[self.b_idx].set(0.0), 0, jnp.inf))
+        return u, its

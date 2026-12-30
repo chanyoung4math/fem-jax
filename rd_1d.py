@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from src.FEM import FiniteElement
+from src.gpu import select_gpu
 from src.plot import plot_error, plot_forcing, plot_solution, plt, save
 
 
@@ -33,7 +34,9 @@ if __name__ == "__main__":
     parser.add_argument("--Nx", type=int, default=32)
     parser.add_argument("--basis_order", type=int, default=1)
     parser.add_argument("--eps", type=float, nargs="+", default=[1e-1, 1e-2, 1e-3])
+    parser.add_argument("--GPU_num", type=int, default=None, help="default: GPU with the least used memory")
     args = parser.parse_args()
+    select_gpu(args.GPU_num)
 
     for eps in args.eps:
         u_exact = lambda x: exact(x, eps)
